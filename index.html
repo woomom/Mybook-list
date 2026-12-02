@@ -1545,5 +1545,149 @@
             alert("조회가 완료되었습니다!");
         }
     </script>
+
+<script>
+/* RDM_READING_STATUS_V1 — add after the original application script. */
+(function () {
+  'use strict';
+  if (window.__rdmReadingStatusInstalled) return;
+  const tabs = [
+    { name: 'books', grid: 'book-grid', render: 'renderBooks', count: 'filtered-book-count', pattern: /^toggleRental\('(rec_\d+)'\)$/ },
+    { name: 'wish', grid: 'wish-grid', render: 'renderWishBooks', count: 'wish-book-count', pattern: /^toggleRental\('(wish_\d+)'\)$/ },
+    { name: 'rental', grid: 'rental-list', render: 'renderRentalList', pattern: /^toggleRentalCheck\('((?:rec|wish)_\d+)'\)$/ }
+  ];
+  if (typeof window.getBookByRentalKey !== 'function' || tabs.some(t => !document.getElementById(t.grid) || typeof window[t.render] !== 'function')) {
+    console.error('독서 상태 추가 기능: 기존 추천 도서 매니저 코드 뒤에 삽입해 주세요.');
+    return;
+  }
+  window.__rdmReadingStatusInstalled = true;
+  const STORAGE_KEY = 'my_reading_status_v1';
+  let readState = Object.create(null);
+  try {
+    const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
+    if (stored && typeof stored === 'object' && !Array.isArray(stored)) {
+      Object.keys(stored).forEach(k => { if (stored[k] === true) readState[k] = true; });
+    }
+  } catch (err) { console.warn('독서 기록을 불러오지 못했습니다.', err); }
+  const filters = { books: 'all', wish: 'all', rental: 'all' };
+  const normalize = s => String(s || '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+  function bookKey(book) {
+    const isbn = String(book.isbn || '').replace(/[^0-9]/g, '');
+    return /^\d{13}$/.test(isbn) ? 'isbn:' + isbn : 'book:' + JSON.stringify([normalize(book.title), normalize(book.author)]);
+  }
+  function isRead(book) { return readState[bookKey(book)] === true; }
+  function refreshAll() { tabs.forEach(t => window[t.render]()); }
+  function setRead(book, value) {
+    const key = bookKey(book);
+    const old = readState[key] === true;
+    if (value) readState[key] = true; else delete readState[key];
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(readState)); }
+    catch (err) {
+      if (old) readState[key] = true; else delete readState[key];
+      alert('독서 기록을 저장하지 못했습니다. 브라우저 저장 공간이나 설정을 확인해 주세요.');
+    }
+    refreshAll();
+  }
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+  function buildFilter(tab) {
+    const grid = document.getElementById(tab.grid);
+    // Remove any serialized filter from the original app's HTML export.
+    grid.parentElement.querySelectorAll('[data-rdm-reading-filter]').forEach(node => node.remove());
+    const bar = el('div', 'bg-white px-4 py-3 rounded-2xl shadow-sm border border-slate-100 flex flex-wrap items-center gap-2 text-xs');
+    bar.dataset.rdmReadingFilter = tab.name;
+    const group = el('div', 'flex flex-wrap items-center gap-1.5');
+    group.setAttribute('role', 'group');
+    group.setAttribute('aria-label', '독서 상태 필터');
+    group.append(el('span', 'font-semibold text-slate-500 mr-1', '독서 상태:'));
+    const options = [['all', '전체'], ['read', '읽은 책'], ['unread', '안 읽은 책']];
+    for (const [value, label] of options) {
+      const button = el('button', '', label);
+      button.type = 'button';
+      button.dataset.readFilter = value;
+      button.addEventListener('click', () => { filters[tab.name] = value; window[tab.render](); });
+      group.append(button);
+    }
+    bar.append(group);
+    grid.parentElement.insertBefore(bar, grid);
+    tab.bar = bar;
+    updateButtons(tab);
+  }
+  function updateButtons(tab) {
+    tab.bar.querySelectorAll('button[data-read-filter]').forEach(button => {
+      const active = button.dataset.readFilter === filters[tab.name];
+      button.className = 'px-3 py-1 rounded-lg transition ' + (active ? 'font-semibold bg-emerald-600 text-white' : 'font-medium bg-slate-100 text-slate-600 hover:bg-slate-200');
+      button.setAttribute('aria-pressed', String(active));
+    });
+  }
+  function createReadControl(book, rental) {
+    const done = isRead(book);
+    const label = el('label', rental
+      ? 'inline-flex items-center gap-2 mt-2 mr-2 cursor-pointer px-3 py-1.5 rounded-xl border select-none ' + (done ? 'bg-sky-50 border-sky-200' : 'bg-slate-50 border-slate-200')
+      : 'flex items-center gap-2 cursor-pointer pt-2 mt-2 border-t border-slate-100 select-none');
+    label.dataset.rdmReadControl = 'true';
+    const input = el('input', 'w-4 h-4 rounded text-sky-600 focus:ring-sky-500 cursor-pointer');
+    input.type = 'checkbox';
+    input.checked = done;
+    input.setAttribute('aria-label', book.title + ' 독서 완료');
+    input.addEventListener('change', () => setRead(book, input.checked));
+    label.append(input, el('span', 'text-xs ' + (done ? 'font-bold text-sky-700' : 'font-medium text-slate-600'), done ? '✓ 독서 완료' : '독서 완료 체크'));
+    return label;
+  }
+  function decorate(tab) {
+    updateButtons(tab);
+    const grid = document.getElementById(tab.grid);
+    let total = 0, visible = 0;
+    // The original renderer makes each book card a direct child of the grid.
+    for (const card of Array.from(grid.children)) {
+      let check = null, match = null;
+      for (const input of card.querySelectorAll('input[type="checkbox"][onchange]')) {
+        const result = tab.pattern.exec(input.getAttribute('onchange') || '');
+        if (result) { check = input; match = result; break; }
+      }
+      if (!match) continue; // Existing empty-state placeholder.
+      const book = window.getBookByRentalKey(match[1]);
+      if (!book) continue;
+      total++;
+      const done = isRead(book);
+      if ((filters[tab.name] === 'read' && !done) || (filters[tab.name] === 'unread' && done)) {
+        card.remove();
+        continue;
+      }
+      visible++;
+      if (tab.name === 'rental') {
+        const loanLabel = check.closest('label');
+        const loanText = loanLabel && loanLabel.querySelector('span');
+        if (loanText) loanText.textContent = check.checked ? '✓ 대출 완료' : '대출 예정';
+        if (loanLabel) loanLabel.insertAdjacentElement('afterend', createReadControl(book, true));
+      } else {
+        // Keep the original rental-list checkbox intact and add a separate reading checkbox.
+        card.append(createReadControl(book, false));
+      }
+    }
+    if (tab.count) document.getElementById(tab.count).textContent = String(visible);
+    if (total > 0 && visible === 0) {
+      const message = filters[tab.name] === 'read' ? '조건에 맞는 읽은 책이 없습니다.' : '조건에 맞는 안 읽은 책이 없습니다.';
+      grid.append(el('div', 'col-span-2 text-center py-12 text-slate-400 text-sm bg-white rounded-2xl border border-slate-100', message));
+    }
+  }
+  tabs.forEach(tab => {
+    buildFilter(tab);
+    const originalRender = window[tab.render];
+    window[tab.render] = function () {
+      const result = originalRender.apply(this, arguments);
+      decorate(tab);
+      return result;
+    };
+  });
+  // The original window.onload will call the wrapped renderers. Also support late script loading.
+  if (document.readyState === 'complete') refreshAll();
+})();
+
+</script>
 </body>
 </html>
